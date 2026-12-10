@@ -64,6 +64,12 @@ class CatalogCacheRefresher
         }
 
         $counts = [];
+        // Ночной полный цикл сам пересобирает product_pharmacy_cache следующим шагом.
+        // Повторная синхронизация после offers только удлиняет прогон и очищает кэш дважды.
+        $syncPharmaciesAfterOffers = !$incremental
+            && $only !== null
+            && in_array('offers', $only, true)
+            && !in_array('product_pharmacies', $only, true);
 
         foreach ($steps as $name => $callback) {
             $this->progress("→ {$name}...");
@@ -71,6 +77,14 @@ class CatalogCacheRefresher
             $counts[$name] = $callback();
             $stepElapsed = round(microtime(true) - $stepStarted, 2);
             $this->progress("✓ {$name}: {$counts[$name]} строк за {$stepElapsed} с");
+
+            if ($name === 'offers' && $syncPharmaciesAfterOffers) {
+                $this->progress('→ product_pharmacies_sync...');
+                $syncStarted = microtime(true);
+                $counts['product_pharmacies_sync'] = $this->syncProductPharmacyCache();
+                $syncElapsed = round(microtime(true) - $syncStarted, 2);
+                $this->progress("✓ product_pharmacies_sync: {$counts['product_pharmacies_sync']} строк за {$syncElapsed} с");
+            }
         }
 
         $this->progressCallback = null;
@@ -350,6 +364,35 @@ class CatalogCacheRefresher
         $this->refreshState->mark('offers', $startedAt);
 
         return $upserted + $deleted;
+    }
+
+    /**
+     * Подтягивает product_pharmacy_cache из уже заполненного offer_cache.
+     * Без TRUNCATE: изменившиеся пары обновляются, пары без остатка или без товара удаляются.
+     * Вызывается только после успешного refreshOffers(). Исключение прерывает команду.
+     */
+    public function syncProductPharmacyCache(): int
+    {
+        return (int) DB::transaction(function () {
+            $deleted = DB::delete(<<<'SQL'
+                DELETE ppc FROM product_pharmacy_cache ppc
+                WHERE NOT EXISTS (
+                    SELECT 1
+                    FROM offer_cache oc
+                    INNER JOIN product_cache pc ON pc.product_id = oc.product_id
+                    WHERE oc.product_id = ppc.product_id
+                      AND oc.pharmacy_id = ppc.pharmacy_id
+                      AND oc.stock_count > 0
+                )
+            SQL);
+
+            $upserted = DB::affectingStatement(
+                $this->buildProductPharmaciesInsertSql()
+                . $this->buildProductPharmaciesChangedUpsertClause()
+            );
+
+            return $deleted + $upserted;
+        });
     }
 
     public function refreshProductPharmacies(bool $truncate = true): int
@@ -951,6 +994,45 @@ class CatalogCacheRefresher
                 schedule = VALUES(schedule),
                 updated_at = VALUES(updated_at)
         SQL;
+    }
+
+    /**
+     * Повторная запись тех же значений не меняет строку и не сдвигает updated_at.
+     */
+    protected function buildProductPharmaciesChangedUpsertClause(): string
+    {
+        $columns = [
+            'product_name',
+            'price',
+            'price_old',
+            'stock_count',
+            'expiration_date',
+            'recipe',
+            'is_recipe',
+            'is_alcohol',
+            'pharmacy_name',
+            'pharmacy_alias',
+            'pharmacy_delivery',
+            'address',
+            'coordinates',
+            'schedule',
+        ];
+
+        $same = implode(' AND ', array_map(
+            fn (string $column) => "product_pharmacy_cache.{$column} <=> VALUES({$column})",
+            $columns
+        ));
+
+        // Сравнение идёт первым: MySQL в этом UPDATE видит ещё старые значения колонок.
+        $assignments = [
+            "product_pharmacy_cache.updated_at = IF({$same}, product_pharmacy_cache.updated_at, VALUES(updated_at))",
+        ];
+
+        foreach ($columns as $column) {
+            $assignments[] = "product_pharmacy_cache.{$column} = VALUES({$column})";
+        }
+
+        return "\n            ON DUPLICATE KEY UPDATE\n                " . implode(",\n                ", $assignments);
     }
 
     protected function buildPromocodesInsertSql(string $extraWhere = ''): string

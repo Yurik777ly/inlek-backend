@@ -219,6 +219,7 @@ class OrderService
 
                 // Получаем данные корзины
                 $cartData = $this->getCartData($orderArray);
+                $this->assertDeliveryExcludesPickupOnlyProducts($orderArray, $cartData);
                 if (empty($cartData['products']) || empty($cartData['orderProducts'])) {
                     return false;
                 }
@@ -298,6 +299,63 @@ class OrderService
                 'delivery' => 'Оформление доставки невозможно: в заказе есть товары, доступные только для самовывоза.',
             ]);
         }
+    }
+
+    /**
+     * Клиент не может включить в доставку товар, которого нет на виртуальном складе,
+     * если он при этом есть в реальной аптеке. availability доставки остаётся absent,
+     * quantity доставки — 0; подмена pharmacy_id в запросе это не обходит.
+     *
+     * @param array<string, mixed> $cartData
+     */
+    private function assertDeliveryExcludesPickupOnlyProducts(array $orderArray, array $cartData): void
+    {
+        $isDelivery = (int) ($orderArray['pharmacy_id'] ?? 0) === PharmaciesView::PHARMACY_ID_FOR_DELIVERY
+            || ($orderArray['delivery'] ?? '') === 'delivery';
+        if (!$isDelivery || $cartData === []) {
+            return;
+        }
+
+        $requested = array_fill_keys(array_map('intval', $orderArray['ids'] ?? []), true);
+        $products = $cartData['products']['cart']['products'] ?? [];
+        if (!is_array($products)) {
+            return;
+        }
+
+        foreach ($products as $product) {
+            if (!is_array($product)) {
+                continue;
+            }
+            $productId = (int) ($product['product_id'] ?? 0);
+            if ($productId <= 0 || !isset($requested[$productId])) {
+                continue;
+            }
+            if ((int) ($product['quantity'] ?? 0) > 0) {
+                continue;
+            }
+            if ($this->productIsInAnotherPharmacy($product)) {
+                throw ValidationException::withMessages([
+                    'delivery' => 'Оформление доставки невозможно: в заказе есть товары, доступные только для самовывоза.',
+                ]);
+            }
+        }
+    }
+
+    /**
+     * @param array<string, mixed> $product
+     */
+    private function productIsInAnotherPharmacy(array $product): bool
+    {
+        $info = $product['product_info'] ?? [];
+        if (is_string($info) && $info !== '') {
+            $decoded = json_decode($info, true);
+            $info = is_array($decoded) ? $decoded : [];
+        }
+        if (!is_array($info)) {
+            return false;
+        }
+
+        return (int) ($info['other_pharmacy'] ?? 0) === 1;
     }
 
     private function catalogFlagIsSet(mixed $value): bool
